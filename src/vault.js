@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { EnvstashError, decryptBuffer, encryptBuffer, extractEnvKeys } from './crypto.js';
+import { inspectTarget, ownershipReceipt, receiptDirectory, requireIgnored, sameFile, sameFileVersion, worktreeRoot } from './targets.js';
 
 export const DEFAULT_VAULT_DIR =
   process.platform === 'win32'
@@ -55,130 +55,6 @@ export function resolvePassphrase(options = {}, env = process.env) {
 function getProfileFilePath(vaultDir, profile) {
   validateProfileName(profile);
   return path.join(vaultDir, `${profile}.json`);
-}
-
-function globRuleToRegex(pattern) {
-  let pat = pattern;
-  if (pat.endsWith('/')) {
-    return null; // Directory-only rule cannot directly match a plain env file unless parent dir
-  }
-  const anchored = pat.startsWith('/');
-  if (anchored) pat = pat.slice(1);
-
-  let escaped = '';
-  for (let i = 0; i < pat.length; i += 1) {
-    const ch = pat[i];
-    if (ch === '*' && pat[i + 1] === '*') {
-      escaped += '.*';
-      i += 1;
-    } else if (ch === '*') {
-      escaped += '[^/]*';
-    } else if (ch === '?') {
-      escaped += '[^/]';
-    } else if ('+^$().|[]{}!\\'.includes(ch)) {
-      escaped += `\\${ch}`;
-    } else {
-      escaped += ch;
-    }
-  }
-
-  const prefix = anchored || pat.includes('/') ? '^' : '(?:^|.*/)';
-  return new RegExp(`${prefix}${escaped}(?:$|/.*)`);
-}
-
-export function isIgnoredByGitignoreFile(gitignorePath, relTargetPath) {
-  if (!fs.existsSync(gitignorePath)) return false;
-  const content = fs.readFileSync(gitignorePath, 'utf8');
-  const norm = relTargetPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  let ignored = false;
-
-  for (const rawLine of content.replace(/\r\n/g, '\n').split('\n')) {
-    const line = rawLine.replace(/\s+$/, '');
-    if (!line || line.startsWith('#')) continue;
-    let negated = false;
-    let rule = line;
-    if (rule.startsWith('!')) {
-      negated = true;
-      rule = rule.slice(1);
-    } else if (rule.startsWith('\\#') || rule.startsWith('\\!')) {
-      rule = rule.slice(1);
-    }
-    if (!rule) continue;
-    const rx = globRuleToRegex(rule);
-    if (rx && rx.test(norm)) {
-      ignored = !negated;
-    }
-  }
-  return ignored;
-}
-
-export function verifyTargetGitIgnored(targetPath, repoDir) {
-  const absRepo = path.resolve(repoDir || '.');
-  const absTarget = path.resolve(absRepo, targetPath);
-  const workDir = fs.existsSync(absRepo) ? absRepo : path.dirname(absTarget);
-
-  if (fs.existsSync(workDir)) {
-    const revParse = spawnSync('git', ['-C', workDir, 'rev-parse', '--is-inside-work-tree'], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-
-    if (revParse.status === 0 && revParse.stdout.trim() === 'true') {
-      const topLevelRes = spawnSync('git', ['-C', workDir, 'rev-parse', '--show-toplevel'], {
-        encoding: 'utf8',
-        windowsHide: true,
-      });
-      const gitRoot =
-        topLevelRes.status === 0 && topLevelRes.stdout.trim()
-          ? path.resolve(topLevelRes.stdout.trim())
-          : workDir;
-
-      const relToGitRoot = path.relative(gitRoot, absTarget).replace(/\\/g, '/');
-      if (!relToGitRoot.startsWith('..')) {
-        const trackedCheck = spawnSync(
-          'git',
-          ['-C', gitRoot, 'ls-files', '--error-unmatch', '--', relToGitRoot],
-          { encoding: 'utf8', windowsHide: true }
-        );
-        if (trackedCheck.status === 0) {
-          return {
-            ignored: false,
-            method: 'git-ls-files',
-            reason: `"${relToGitRoot}" is already tracked by git`,
-          };
-        }
-
-        const ignoreCheck = spawnSync(
-          'git',
-          ['-C', gitRoot, 'check-ignore', '-q', '--', relToGitRoot],
-          { encoding: 'utf8', windowsHide: true }
-        );
-        if (ignoreCheck.status === 0) {
-          return { ignored: true, method: 'git-check-ignore' };
-        }
-        if (ignoreCheck.status === 1) {
-          return {
-            ignored: false,
-            method: 'git-check-ignore',
-            reason: `"${relToGitRoot}" is not ignored by git (add it to .gitignore before applying secrets)`,
-          };
-        }
-      }
-    }
-  }
-
-  // Fallback for non-git directories: inspect .gitignore in repoDir
-  const relToRepo = path.relative(absRepo, absTarget).replace(/\\/g, '/');
-  const gitignorePath = path.join(absRepo, '.gitignore');
-  if (!relToRepo.startsWith('..') && isIgnoredByGitignoreFile(gitignorePath, relToRepo)) {
-    return { ignored: true, method: 'gitignore-rule' };
-  }
-
-  return {
-    ignored: false,
-    method: 'gitignore-rule',
-    reason: `"${path.basename(absTarget)}" is not excluded by git or .gitignore in ${absRepo}`,
-  };
 }
 
 export function saveProfile({ profile, fromFile, vaultDir, passphrase }) {
@@ -266,7 +142,6 @@ export function applyProfile({
   profile,
   toFile,
   repoDir,
-  forceUnignored = false,
   vaultDir,
   passphrase,
 }) {
@@ -283,34 +158,44 @@ export function applyProfile({
     throw new EnvstashError(`Vault profile "${profile}" contains invalid JSON`, 'CORRUPT_VAULT', 2);
   }
 
-  const absRepo = path.resolve(repoDir || '.');
-  if (!fs.existsSync(absRepo) || !fs.statSync(absRepo).isDirectory()) {
-    throw new EnvstashError(`Repository directory does not exist: ${absRepo}`, 'REPO_NOT_FOUND', 2);
-  }
-
+  const absRepo = worktreeRoot(repoDir);
   const defaultTargetName =
     record.sourceFileName === '.dev.vars' || record.sourceFileName === '.env'
       ? record.sourceFileName
       : '.env';
-  const chosenTarget = toFile || defaultTargetName;
-  const absTarget = path.isAbsolute(chosenTarget)
-    ? path.normalize(chosenTarget)
-    : path.resolve(absRepo, chosenTarget);
-
-  // Verify git ignore status BEFORE decrypting or writing any plaintext bytes to disk!
-  const ignoreCheck = verifyTargetGitIgnored(absTarget, absRepo);
-  if (!ignoreCheck.ignored && !forceUnignored) {
+  const target = inspectTarget(absRepo, toFile ?? defaultTargetName);
+  requireIgnored(absRepo, target);
+  if (target.stat) {
     throw new EnvstashError(
-      `Refusing to write plaintext secrets: ${ignoreCheck.reason}. Pass --force-unignored to override.`,
-      'TARGET_UNIGNORED',
+      `Refusing to overwrite existing file "${target.gitPath}".`,
+      'TARGET_EXISTS',
       2
     );
   }
 
+  receiptDirectory(vaultDir);
   const plaintextBuf = decryptBuffer(record, passphrase, profile);
+  let created;
   try {
-    fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-    fs.writeFileSync(absTarget, plaintextBuf, { mode: 0o600 });
+    inspectTarget(absRepo, target.file);
+    fs.mkdirSync(path.dirname(target.file), { recursive: true });
+    inspectTarget(absRepo, target.file);
+    const fd = fs.openSync(target.file, 'wx', 0o600);
+    try {
+      created = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, plaintextBuf);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const written = inspectTarget(absRepo, target.file).stat;
+    if (!sameFile(created, written)) {
+      throw new EnvstashError('Target changed while applying the profile.', 'UNSAFE_TARGET', 2);
+    }
+    fs.writeFileSync(ownershipReceipt(vaultDir, target.file, written), '', { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    // Roll back only the file created by this call, never a replacement.
+    if (created && sameFile(created, inspectTarget(absRepo, target.file).stat)) fs.unlinkSync(target.file);
+    throw err;
   } finally {
     plaintextBuf.fill(0);
   }
@@ -318,27 +203,26 @@ export function applyProfile({
   return {
     ok: true,
     profile,
-    targetFile: absTarget,
+    targetFile: target.file,
     keyCount: record.keyCount ?? 0,
-    ignored: ignoreCheck.ignored,
-    forcedUnignored: Boolean(!ignoreCheck.ignored && forceUnignored),
+    ignored: true,
+    forcedUnignored: false,
   };
 }
 
-function secureWipeAndUnlink(filePath) {
-  const lstat = fs.lstatSync(filePath);
-  if (lstat.isSymbolicLink()) {
-    fs.unlinkSync(filePath);
-    return;
+function requireUnchanged(current, expected) {
+  if (!sameFileVersion(current, expected)) {
+    throw new EnvstashError('Target changed during strip; refusing to continue.', 'TARGET_UNMANAGED', 2);
   }
-  if (!lstat.isFile()) {
-    throw new EnvstashError(`Target is not a regular file: ${filePath}`, 'INVALID_STRIP_TARGET', 2);
-  }
+}
 
-  const size = lstat.size;
-  if (size > 0) {
-    const fd = fs.openSync(filePath, 'r+');
-    try {
+function secureWipeAndUnlink(root, { file, stat }) {
+  requireUnchanged(inspectTarget(root, file).stat, stat);
+  const fd = fs.openSync(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    requireUnchanged(fs.fstatSync(fd, { bigint: true }), stat);
+    const size = Number(stat.size);
+    if (size > 0) {
       const chunkSize = Math.min(size, 64 * 1024);
       let offset = 0;
       while (offset < size) {
@@ -357,27 +241,41 @@ function secureWipeAndUnlink(filePath) {
         offset += len;
       }
       fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
     }
+  } finally {
+    fs.closeSync(fd);
   }
-  fs.unlinkSync(filePath);
+  if (!sameFile(inspectTarget(root, file).stat, stat)) {
+    throw new EnvstashError('Target identity changed during strip.', 'UNSAFE_TARGET', 2);
+  }
+  fs.unlinkSync(file);
 }
 
-export function stripWorktreeSecrets({ file, repoDir }) {
-  const absRepo = path.resolve(repoDir || '.');
-  const candidates = file
-    ? [path.isAbsolute(file) ? path.normalize(file) : path.resolve(absRepo, file)]
-    : [path.join(absRepo, '.env'), path.join(absRepo, '.dev.vars')];
-
-  const removed = [];
+export function stripWorktreeSecrets({ file, repoDir, vaultDir = resolveVaultDir() }) {
+  const absRepo = worktreeRoot(repoDir);
+  const candidates = file == null ? ['.env', '.dev.vars'] : [file];
+  const managed = [];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      secureWipeAndUnlink(candidate);
-      removed.push(candidate);
+    const target = inspectTarget(absRepo, candidate);
+    if (file != null || target.stat) requireIgnored(absRepo, target);
+    if (!target.stat) continue;
+    const receipt = ownershipReceipt(vaultDir, target.file, target.stat);
+    const marker = fs.lstatSync(receipt, { throwIfNoEntry: false });
+    if (!marker?.isFile() || marker.nlink !== 1 || marker.size !== 0) {
+      throw new EnvstashError(
+        `Refusing to strip "${target.gitPath}": it is not an unchanged file applied from this vault.`,
+        'TARGET_UNMANAGED', 2
+      );
     }
+    managed.push({ ...target, receipt });
   }
 
+  const removed = [];
+  for (const target of managed) {
+    secureWipeAndUnlink(absRepo, target);
+    fs.unlinkSync(target.receipt);
+    removed.push(target.file);
+  }
   return {
     ok: true,
     repoDir: absRepo,

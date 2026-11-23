@@ -13,24 +13,23 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const BIN_PATH = path.join(REPO_ROOT, 'bin', 'envstash.js');
 
 function makeTempSandbox(t) {
-  const baseCache = fs.existsSync('D:\\Codex\\Projects')
-    ? path.join('D:\\Codex\\Projects', '.cache')
-    : os.tmpdir();
-  fs.mkdirSync(baseCache, { recursive: true });
-  const root = fs.mkdtempSync(path.join(baseCache, 'envstash-test-'));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'envstash-test-'));
   const vaultDir = path.join(root, 'vault');
   const repoDir = path.join(root, 'repo');
   const sourceDir = path.join(root, 'source');
   fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(sourceDir, { recursive: true });
 
-  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  const git = (...args) => execFileSync('git', args, { cwd: repoDir, windowsHide: true });
+  git('init', '-q', '--template=');
+  git('config', 'core.autocrlf', 'false');
+  git('config', 'core.excludesFile', path.join(root, 'no-global-excludes'));
 
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  return { root, vaultDir, repoDir, sourceDir };
+  return { root, vaultDir, repoDir, sourceDir, git };
 }
 
 async function execCli(args, envOverrides = {}) {
@@ -133,7 +132,7 @@ test('AES-256-GCM roundtrip: save -> ls -> apply -> strip with zero plaintext le
   assert.equal(fs.readFileSync(appliedEnvPath, 'utf8'), originalEnv);
 
   // 4. Strip
-  const stripRes = await execCli(['strip', '--repo-dir', repoDir, '--json']);
+  const stripRes = await execCli(['strip', '--repo-dir', repoDir, '--vault-dir', vaultDir, '--json']);
   assert.equal(stripRes.code, 0);
   const stripJson = JSON.parse(stripRes.stdout);
   assert.deepEqual(stripJson.removed, [appliedEnvPath]);
@@ -178,7 +177,7 @@ test('wrong passphrase or tampered auth tag is rejected with exit code 2 (GCM au
   assert.equal(fs.existsSync(path.join(repoDir, '.dev.vars')), false);
 });
 
-test('refuses to write unignored .env with exit code 2 before touching disk unless --force-unignored', async (t) => {
+test('refuses to write an unignored .env even with the legacy override', async (t) => {
   const { vaultDir, repoDir, sourceDir } = makeTempSandbox(t);
   const srcEnv = path.join(sourceDir, '.env');
   fs.writeFileSync(srcEnv, 'SECRET_KEY=never_commit_me\n', 'utf8');
@@ -199,7 +198,7 @@ test('refuses to write unignored .env with exit code 2 before touching disk unle
   assert.match(refused.stderr, /TARGET_UNIGNORED/);
   assert.equal(fs.existsSync(targetEnv), false, 'Must NEVER write plaintext to unignored path');
 
-  // Explicit --force-unignored override succeeds
+  // The legacy option must not bypass the worktree ignore requirement.
   const forced = await execCli(
     [
       'apply',
@@ -215,9 +214,163 @@ test('refuses to write unignored .env with exit code 2 before touching disk unle
     ],
     { ENVSTASH_KEY: 'pass-1234' }
   );
-  assert.equal(forced.code, 0);
-  assert.equal(fs.existsSync(targetEnv), true);
-  assert.equal(fs.readFileSync(targetEnv, 'utf8'), 'SECRET_KEY=never_commit_me\n');
+  assert.equal(forced.code, 2);
+  assert.match(forced.stderr, /TARGET_UNIGNORED/);
+  assert.equal(fs.existsSync(targetEnv), false);
+});
+
+async function makeProfile(t, fileName = '.env') {
+  const sandbox = makeTempSandbox(t);
+  const source = path.join(sandbox.sourceDir, fileName);
+  const sample = 'FIXTURE_SETTING=synthetic\n';
+  fs.writeFileSync(source, sample);
+  const vaultArgs = ['--vault-dir', sandbox.vaultDir, '--json'];
+  const env = { ENVSTASH_KEY: 'synthetic-test-passphrase' };
+  const saved = await execCli(['save', 'fixture', '--from', source, ...vaultArgs], env);
+  assert.equal(saved.code, 0, saved.stderr);
+  const apply = (...args) => execCli(['apply', 'fixture', '--repo-dir', sandbox.repoDir, ...vaultArgs, ...args], env);
+  const strip = (...args) => execCli(['strip', '--repo-dir', sandbox.repoDir, ...vaultArgs, ...args], env);
+  return { ...sandbox, source, sample, apply, strip };
+}
+
+test('a tracked target is ineligible even with an ignore rule and the legacy override', async (t) => {
+  const { repoDir, git, apply, strip } = await makeProfile(t);
+  const file = path.join(repoDir, '.env');
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n');
+  fs.writeFileSync(file, 'fixture tracked contents\n');
+  git('add', '-f', '--', '.env');
+  const refused = await apply('--force-unignored');
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, /TARGET_TRACKED/);
+  assert.equal((await strip('--file', '.env')).code, 2);
+  assert.equal(fs.readFileSync(file, 'utf8') === 'fixture tracked contents\n', true);
+});
+
+test('an unrelated ignored file is neither overwritten on apply nor removed on strip', async (t) => {
+  const { repoDir, apply, strip } = await makeProfile(t);
+  const file = path.join(repoDir, '.env');
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n');
+  fs.writeFileSync(file, 'fixture user-managed file\n');
+  const refusal = await apply();
+  assert.equal(refusal.code, 2);
+  assert.match(refusal.stderr, /TARGET_EXISTS/);
+  const stripped = await strip();
+  assert.equal(stripped.code, 2);
+  assert.match(stripped.stderr, /TARGET_UNMANAGED/);
+  assert.equal(fs.readFileSync(file, 'utf8') === 'fixture user-managed file\n', true);
+});
+
+test('strip leaves changed files alone and checks all default candidates before wiping', async (t) => {
+  const { repoDir, apply, strip } = await makeProfile(t);
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n.dev.vars\n');
+  assert.equal((await apply()).code, 0);
+  assert.equal((await apply('--to', '.dev.vars')).code, 0);
+  const changed = path.join(repoDir, '.dev.vars');
+  fs.appendFileSync(changed, '# updated synthetic fixture\n');
+  const refusal = await strip();
+  assert.equal(refusal.code, 2);
+  assert.match(refusal.stderr, /TARGET_UNMANAGED/);
+  assert.equal(fs.existsSync(path.join(repoDir, '.env')), true);
+  assert.equal(fs.readFileSync(changed, 'utf8').endsWith('# updated synthetic fixture\n'), true);
+  assert.equal((await strip('--file', '.env')).code, 0);
+});
+
+test('explicit targets must be contained in the selected worktree', async (t) => {
+  const { root, repoDir, apply, strip } = await makeProfile(t);
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n');
+  const unusedSibling = path.join(root, 'outside', '.env');
+  for (const candidate of [unusedSibling, '../outside/.env']) {
+    const write = await apply('--to', candidate);
+    const wipe = await strip('--file', candidate);
+    assert.match(write.stderr, /UNSAFE_TARGET/);
+    assert.match(wipe.stderr, /UNSAFE_TARGET/);
+    assert.equal(write.code, 2);
+    assert.equal(wipe.code, 2);
+  }
+  assert.equal(fs.existsSync(unusedSibling), false);
+});
+
+test('a symlink or Windows junction in a target path is refused before any mutation', async (t) => {
+  const { repoDir, sourceDir, apply, strip } = await makeProfile(t);
+  const emptyDir = path.join(sourceDir, 'empty');
+  fs.mkdirSync(emptyDir);
+  const alias = path.join(repoDir, 'alias');
+  const target = path.join('alias', '.env');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(emptyDir, alias, linkType);
+  try {
+    const write = await apply('--to', target);
+    const wipe = await strip('--file', target);
+    assert.match(write.stderr, /UNSAFE_TARGET/);
+    assert.match(wipe.stderr, /UNSAFE_TARGET/);
+    assert.equal(write.code, 2);
+    assert.equal(wipe.code, 2);
+    assert.equal(fs.existsSync(path.join(emptyDir, '.env')), false);
+  } finally {
+    fs.unlinkSync(alias);
+  }
+});
+
+test('hard-linked targets are not eligible to strip', async (t) => {
+  const { repoDir, source, strip } = await makeProfile(t);
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n');
+  fs.linkSync(source, path.join(repoDir, '.env'));
+  const refusal = await strip('--file', '.env');
+  assert.equal(refusal.code, 2);
+  assert.match(refusal.stderr, /UNSAFE_TARGET/);
+  assert.equal(fs.existsSync(path.join(repoDir, '.env')), true);
+});
+
+test('a real worktree is required even when a plain directory has a matching .gitignore', async (t) => {
+  const { root, apply, strip } = await makeProfile(t);
+  const plain = path.join(root, 'plain');
+  fs.mkdirSync(plain);
+  fs.writeFileSync(path.join(plain, '.gitignore'), '.env\n');
+  const write = await apply('--repo-dir', plain);
+  const wipe = await strip('--repo-dir', plain, '--file', '.env');
+  assert.equal(write.code, 2);
+  assert.equal(wipe.code, 2);
+  assert.match(write.stderr, /GIT_PREFLIGHT_FAILED/);
+  assert.match(wipe.stderr, /GIT_PREFLIGHT_FAILED/);
+  assert.equal(fs.existsSync(path.join(plain, '.env')), false);
+});
+
+test('an explicitly selected nested ignored file and the source default can be applied and stripped', async (t) => {
+  const { repoDir, sample, apply, strip } = await makeProfile(t, '.dev.vars');
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.dev.vars\n');
+  const nested = path.join(repoDir, 'private', '.dev.vars');
+  const applied = await apply('--to', nested);
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.equal(fs.readFileSync(nested, 'utf8') === sample, true);
+  const stripped = await strip('--file', nested);
+  assert.equal(stripped.code, 0, stripped.stderr);
+  assert.equal(fs.existsSync(nested), false);
+  assert.equal((await apply()).code, 0);
+  const ordinaryStrip = await strip();
+  assert.equal(ordinaryStrip.code, 0, ordinaryStrip.stderr);
+  assert.deepEqual(JSON.parse(ordinaryStrip.stdout).removed, [path.join(repoDir, '.dev.vars')]);
+});
+
+test('linked worktrees use their own index and recheck ignore rules on strip', async (t) => {
+  const { root, repoDir, git, apply, strip } = await makeProfile(t);
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '/.env\n');
+  git('add', '--', '.gitignore');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'Synthetic fixture');
+  const linked = path.join(root, 'linked');
+  git('worktree', 'add', '-q', '--detach', linked);
+  const written = await apply('--repo-dir', linked);
+  assert.equal(written.code, 0, written.stderr);
+  const gitignore = path.join(linked, '.gitignore');
+  fs.writeFileSync(gitignore, '');
+  const refused = await strip('--repo-dir', linked);
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, /TARGET_UNIGNORED/);
+  assert.equal(fs.existsSync(path.join(linked, '.env')), true);
+  fs.writeFileSync(gitignore, '/.env\n');
+  const stripped = await strip('--repo-dir', linked);
+  assert.equal(stripped.code, 0, stripped.stderr);
+  assert.equal(fs.existsSync(path.join(linked, '.env')), false);
+  git('worktree', 'remove', linked);
 });
 
 test('repository contains zero U+2014 em dashes across all tracked project files', () => {

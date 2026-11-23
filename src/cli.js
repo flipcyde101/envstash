@@ -21,9 +21,12 @@ Encrypted local .env / .dev.vars profile vault for ephemeral worktrees (scrypt +
 Usage:
   envstash save <profile> --from <envFile> [--vault-dir <dir>] [--key-file <path>] [--json]
   envstash ls [--vault-dir <dir>] [--json]
-  envstash apply <profile> [--to <targetFile>] [--repo-dir <dir>] [--force-unignored] [--vault-dir <dir>] [--key-file <path>] [--json]
-  envstash strip [--file <targetFile>] [--repo-dir <dir>] [--json]
+  envstash apply <profile> [--to <targetFile>] [--repo-dir <dir>] [--vault-dir <dir>] [--key-file <path>] [--json]
+  envstash strip [--file <targetFile>] [--repo-dir <dir>] [--vault-dir <dir>] [--json]
   envstash --help | --version
+
+Apply requires a new, Git-ignored file inside the selected worktree. Strip removes
+only unchanged files applied by this vault. --force-unignored no longer bypasses checks.
 
 Environment Variables:
   ENVSTASH_KEY     Encryption passphrase (alternative to --key-file)
@@ -44,7 +47,6 @@ export function parseCliArgs(argv) {
     repoDir: null,
     vaultDir: null,
     keyFile: null,
-    forceUnignored: false,
     json: false,
     help: false,
     version: false,
@@ -68,7 +70,7 @@ export function parseCliArgs(argv) {
       } else if (arg === '--json') {
         flags.json = true;
       } else if (arg === '--force-unignored') {
-        flags.forceUnignored = true;
+        // Accept the old option for compatibility without bypassing any checks.
       } else if (arg === '--from') {
         flags.from = readValue('--from', i);
         i += 1;
@@ -193,7 +195,6 @@ export async function runCli(argv, io = {}) {
         profile,
         toFile: flags.to,
         repoDir: flags.repoDir,
-        forceUnignored: flags.forceUnignored,
         vaultDir,
         passphrase,
       });
@@ -209,6 +210,7 @@ export async function runCli(argv, io = {}) {
       const res = stripWorktreeSecrets({
         file: flags.file,
         repoDir: flags.repoDir,
+        vaultDir,
       });
       if (flags.json) {
         stdout(JSON.stringify(res, null, 2));
